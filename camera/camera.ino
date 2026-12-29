@@ -20,14 +20,54 @@
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
+#define IMG_PACK 1
+#define chunk_pack 2
+#define ACK 3
+#define RESEND 4
+
+struct frame {
+  uint8_t* data;
+  unsigned int size;
+  unsigned int width;
+  unsigned int height;
+};
+
+WiFiUDP udp;
+
+frame* f = new frame;
+const int CHUNKSIZE =  1024;
+int currentFrame = 0;
+bool addFrame = true;
+
+IPAddress recvIP;
+int recvPORT;
+int PORT = 7777;
+
 struct ImgPacket {
-  int packetID;
-  uint8_t* chunkData;
+  uint8_t packetType = 1;
+  unsigned int size;
+  unsigned int width;
+  unsigned int height;
+  unsigned short numChunks;
+};
+
+struct chunkPacket {
+  uint8_t packetType = 2;
+  unsigned int packetID;
+  uint8_t* data;
+};
+
+// Sent by the app to tell the camera that it received the full frame.
+struct ackPacket {
+  uint8_t packetType = 3;
+  char status; // P - Received, F - Failed, R - Ready
 };
 
 const char* ssid = "RC Car";
 const char* pass = "";
 bool wifi_connected = false;
+
+int sizeChunkHeader = sizeof(uint8_t) + sizeof(unsigned int);
 
 void initCamera() {
   camera_config_t config;
@@ -66,6 +106,37 @@ void initCamera() {
 }
 
 
+void handshake() {
+  char* msg;
+
+  udp.begin(PORT);
+  bool found = false;
+  const char* handshake = "Hello Client. Camera Here!";
+  uint8_t* handshake_buf = (uint8_t*)handshake;
+
+  while (!found) {
+    udp.beginPacket(WiFi.broadcastIP(), PORT);
+    udp.write(handshake_buf, strlen(handshake));
+    udp.endPacket();
+
+    delay(5);
+
+    udp.parsePacket();
+    udp.read(msg, 1024);
+
+    if (strcmp(msg, "Handshake Acknowledged")) {
+      recvIP = udp.remoteIP();
+      recvPORT = udp.remotePort();
+      Serial.printf("Found Client... IP:%c   Port:%d", recvIP, recvPORT);
+      found = true;
+    } else {
+      Serial.println("Failed to find client!");
+    }
+  }
+
+}
+
+
 void setup() {
   // put your setup code here, to run once:
   initCamera();
@@ -91,6 +162,8 @@ void setup() {
 
   wifi_connected = true;
   Serial.println("Connected successfully to the wifi network!");
+
+  handshake();
 }
 
 esp_err_t camera_capture(){
@@ -100,16 +173,102 @@ esp_err_t camera_capture(){
         ESP_LOGE(TAG, "Camera Capture Failed");
         return ESP_FAIL;
     }
-    //replace this with your own function
-    //process_image(fb->width, fb->height, fb->format, fb->buf, fb->len);
+
+    f->size = fb->len;
+    f->data = new uint8_t[f->size];
+    memcpy(f->data, fb->buf, f->size);
+    f->width = fb->width;
+    f->height = fb->height;
   
     //return the frame buffer back to the driver for reuse
     esp_camera_fb_return(fb);
     return ESP_OK;
 }
 
+char sendFrameData() {
+  int numChunks = (f->size / CHUNKSIZE) + 1;
+  ImgPacket* imgP = new ImgPacket;
+  uint8_t* buf;
+  uint8_t* recv_buf;
+  int pos = 0;
+
+  imgP->size = f->size;
+  imgP->width = f->width;
+  imgP->height = f->height;
+  imgP->numChunks = numChunks;
+  buf = (uint8_t*)imgP;
+
+  udp.beginPacket(recvIP, recvPORT);
+  udp.write(buf, sizeof(ImgPacket));
+  udp.endPacket();
+
+  delete imgP;
+
+  // Listen for ack packet
+  unsigned long timer = millis();
+  while (millis() - timer < 200 )
+  {
+    int size = udp.parsePacket();
+    if (size > 0) {
+      udp.read(recv_buf, sizeof(ackPacket));
+      if (recv_buf[0] == ACK && (char)recv_buf[1] == 'R') {
+        break;
+      }
+    }
+  }
+
+  Serial.println("Sending chunks.");
+  chunkPacket* chunk_p = new chunkPacket;
+  chunk_p->data = new uint8_t[CHUNKSIZE];
+  for (int i = 0; i < numChunks; i++) {
+    chunk_p->packetID = i;
+    memcpy(chunk_p->data, f->data+pos, CHUNKSIZE);
+    Serial.printf("Sending packet %d", i);
+    buf = (uint8_t*)chunk_p;
+    pos += CHUNKSIZE;
+
+    udp.beginPacket(recvIP, recvPORT);
+    udp.write(buf, sizeChunkHeader);
+    udp.write(chunk_p->data, CHUNKSIZE);
+    udp.endPacket();
+
+    delay(1);
+  }
+
+  pos = 0;
+
+  // Check for any resend requests
+  timer = millis();
+  while (millis() - timer < 1500) {
+    int size = udp.parsePacket();
+    if (size > 0) {
+      udp.read(recv_buf, sizeChunkHeader);
+      
+      if (recv_buf[0] == RESEND) {
+        unsigned int packetNum = *((unsigned int*)(recv_buf+1));
+        chunk_p->packetID = packetNum;
+        memcpy(chunk_p->data, f->data+(CHUNKSIZE * packetNum), CHUNKSIZE);
+        Serial.printf("Resending packet %d", packetNum);
+        buf = (uint8_t*)chunk_p;
+
+        udp.beginPacket(recvIP, recvPORT);
+        udp.write(buf, sizeChunkHeader);
+        udp.write(chunk_p->data, CHUNKSIZE);
+        udp.endPacket();
+      }
+    }
+  }
+
+  delete[] chunk_p->data;
+  delete chunk_p;
+  delete[] f->data;
+
+}
 
 void loop() {
   // put your main code here, to run repeatedly:
+  esp_err_t status = camera_capture();
+
+  delay(10);
 
 }
